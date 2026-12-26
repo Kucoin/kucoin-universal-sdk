@@ -71,8 +71,12 @@ class WebSocketClient(WebsocketTransport):
             self.on_event(WebSocketEvent.EVENT_CLIENT_SHUTDOWN, "", "")
             self.shutdown.set()
             self.close()
-            self.reconnect_thread.join()
-            self.token_provider.close()
+            reconnect_thread = self.reconnect_thread
+
+        # The reconnect loop also acquires conn_lock; never join it under that lock.
+        if reconnect_thread is not None and reconnect_thread is not threading.current_thread():
+            reconnect_thread.join()
+        self.token_provider.close()
 
     def run(self):
         if not self.keep_alive_thread or not self.keep_alive_thread.is_alive():
@@ -125,7 +129,7 @@ class WebSocketClient(WebsocketTransport):
                     self.on_event(WebSocketEvent.EVENT_TRY_RECONNECT, "", "")
                     attempt = 0
 
-                    while True:
+                    while not self.shutdown.is_set():
                         if not self.options.reconnect or (
                                 self.options.reconnect_attempts != -1 and attempt >= self.options.reconnect_attempts):
                             logging.error("Max reconnect attempts reached or reconnect disabled")
@@ -134,9 +138,12 @@ class WebSocketClient(WebsocketTransport):
 
                         logging.info(
                             f"Reconnecting in {self.options.reconnect_interval} seconds... (attempt {attempt})")
-                        time.sleep(self.options.reconnect_interval)
+                        if self.shutdown.wait(self.options.reconnect_interval):
+                            break
                         try:
                             with self.conn_lock:
+                                if self.shutdown.is_set():
+                                    break
                                 self.close()
                                 self.dial()
                             self.connected.set()
@@ -152,7 +159,7 @@ class WebSocketClient(WebsocketTransport):
 
                 finally:
                     self.reconnecting.clear()
-            time.sleep(1)
+            self.shutdown.wait(1)
         logging.info("Exiting read loop...")
 
     def keep_alive_loop(self):
